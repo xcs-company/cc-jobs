@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""cc-jobs: start, list, read and stop the long-running jobs Claude Code launches.
+
+Every job is a transient systemd user unit named cc-<name>-<YYYYmmdd-HHMMSS>, so it outlives the Claude Code
+session (linger is on), systemd tracks every process it starts (stop kills the whole tree, never a
+look-alike), and its output goes to the journal. A record of each start is kept in
+~/.local/state/cc-jobs/jobs.jsonl, so finished jobs can still be listed and their logs read.
+
+    cc-jobs start NAME [--cwd DIR] [--note TEXT] -- COMMAND [ARGS...]
+    cc-jobs list [--all] [--json]
+    cc-jobs status ID
+    cc-jobs logs ID [-n LINES] [--grep TEXT]
+    cc-jobs stop ID
+    cc-jobs clean                         forget finished jobs (their units; the journal keeps the logs)
+    cc-jobs --host HOST ...               the same on another machine over ssh (cc-jobs installed there too)
+
+ID is the unit name (cc-...), or a unique part of it such as the name or the start time.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path.home() / ".local/state/cc-jobs"
+REC = STATE / "jobs.jsonl"
+PROPS = ["ActiveState", "SubState", "Result", "ExecMainStatus", "MainPID", "ExecMainStartTimestamp",
+         "ExecMainExitTimestamp", "MemoryCurrent", "LoadState"]
+
+
+def env():
+    """systemctl --user needs the user bus even when called from cron or ssh."""
+    e = dict(os.environ)
+    uid = os.getuid()
+    e.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    e.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    return e
+
+
+def run(cmd, check=True):
+    r = subprocess.run(cmd, env=env(), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        sys.exit(f"{' '.join(cmd[:3])}: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def records():
+    if not REC.exists():
+        return []
+    out = []
+    for line in REC.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def show(unit):
+    r = run(["systemctl", "--user", "show", unit, "-p", ",".join(PROPS)], check=False)
+    return dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+
+
+ENDED = STATE / "ended.json"
+
+
+def ended():
+    try:
+        return json.loads(ENDED.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(unit, state, when):
+    e = ended()
+    e[unit] = {"state": state, "ended": when}
+    STATE.mkdir(parents=True, exist_ok=True)
+    ENDED.write_text(json.dumps(e, ensure_ascii=False))
+
+
+def state_of(p):
+    if p.get("LoadState") == "not-found":
+        return "gone"  # cleaned: only the journal is left
+    a, s = p.get("ActiveState"), p.get("SubState")
+    if a == "active" and s == "running":
+        return "running"
+    if a == "active" and s == "exited":
+        return "finished" if p.get("ExecMainStatus", "0") == "0" else f"exit {p.get('ExecMainStatus')}"
+    if a == "failed":
+        return f"failed ({p.get('Result')}, exit {p.get('ExecMainStatus')})"
+    return a or "?"
+
+
+def resolve(key):
+    recs = records()
+    exact = [r for r in recs if r["unit"] == key]
+    if exact:
+        return exact[-1]
+    hits = [r for r in recs if key in r["unit"]]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        sys.exit(f"no job matches '{key}' (see: cc-jobs list --all)")
+    sys.exit(f"'{key}' matches {len(hits)} jobs, be more specific:\n" + "\n".join(r["unit"] for r in hits))
+
+
+def cmd_start(a):
+    if not a.command:
+        sys.exit("give the command after --")
+    cmd = a.command
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.name).strip("-") or "job"
+    unit = f"cc-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
+    line = " ".join(shlex.quote(c) for c in cmd)
+    # bash -lc: the user's PATH as in a login shell; exec so the command itself is the main process.
+    # RemainAfterExit keeps the unit after it ends, so list/status still show how it finished.
+    run(["systemd-run", "--user", "--quiet", f"--unit={unit}", f"--description=cc-jobs {name}: {line[:200]}",
+         f"--working-directory={cwd}", "-p", "RemainAfterExit=yes", "-p", "KillMode=control-group",
+         "bash", "-lc", f"exec {line}"])
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(REC, "a") as f:
+        f.write(json.dumps({"unit": unit, "name": name, "cwd": cwd, "command": line, "note": a.note or "",
+                            "started": time.strftime("%F %T")}, ensure_ascii=False) + "\n")
+    time.sleep(0.5)
+    print(json.dumps({"id": unit, "state": state_of(show(unit)), "pid": show(unit).get("MainPID")}))
+
+
+def rows(all_):
+    out = []
+    for r in records():
+        p = show(r["unit"])
+        st, end = state_of(p), p.get("ExecMainExitTimestamp") or ""
+        if st == "gone":
+            if not all_:
+                continue
+            old = ended().get(r["unit"], {})
+            st, end = "removed, was " + old.get("state", "?"), old.get("ended", "")
+        out.append({"id": r["unit"], "name": r["name"], "state": st, "pid": int(p.get("MainPID") or 0),
+                    "started": r["started"], "ended": end,
+                    "cwd": r["cwd"], "command": r["command"], "note": r.get("note", "")})
+    return out
+
+
+def cmd_list(a):
+    rs = rows(a.all)
+    if a.json:
+        print(json.dumps(rs, ensure_ascii=False))
+        return
+    if not rs:
+        print("(no jobs)")
+    for r in rs:
+        print(f"{r['id']:<44} {r['state']:<22} pid {r['pid']:<8} started {r['started']}  {r['command'][:90]}")
+
+
+def cmd_status(a):
+    r = resolve(a.id)
+    p = show(r["unit"])
+    print(json.dumps({**r, "state": state_of(p), "pid": int(p.get("MainPID") or 0),
+                      "ended": p.get("ExecMainExitTimestamp") or "", "memory": p.get("MemoryCurrent")},
+                     ensure_ascii=False, indent=1))
+
+
+def cmd_logs(a):
+    r = resolve(a.id)
+    out = run(["journalctl", "--user", "-u", r["unit"], "-o", "cat", "--no-pager", "-n", str(a.n if not a.grep else 100000)],
+              check=False).stdout.splitlines()
+    if a.grep:
+        out = [l for l in out if a.grep in l][-a.n:]
+    print("\n".join(out))
+
+
+def cmd_stop(a):
+    r = resolve(a.id)
+    p = show(r["unit"])
+    before = state_of(p)
+    remember(r["unit"], "stopped by cc-jobs stop" if before == "running" else before,
+             time.strftime("%F %T") if before == "running" else p.get("ExecMainExitTimestamp", ""))
+    run(["systemctl", "--user", "stop", r["unit"]], check=False)
+    run(["systemctl", "--user", "reset-failed", r["unit"]], check=False)
+    print(json.dumps({"id": r["unit"], "was": before, "now": state_of(show(r["unit"]))}))
+
+
+def cmd_clean(a):
+    done = []
+    for r in rows(False):
+        if r["state"] != "running":
+            remember(r["id"], r["state"], r["ended"])
+            run(["systemctl", "--user", "stop", r["id"]], check=False)
+            run(["systemctl", "--user", "reset-failed", r["id"]], check=False)
+            done.append(r["id"])
+    print(json.dumps({"cleaned": done}))
+
+
+def main():
+    argv = sys.argv[1:]
+    if len(argv) >= 2 and argv[0] == "--host":  # same command on another machine
+        host, rest = argv[1], argv[2:]
+        os.execvp("ssh", ["ssh", "-o", "BatchMode=yes", host, "~/.local/bin/cc-jobs " + " ".join(shlex.quote(x) for x in rest)])
+    command = []
+    if argv and argv[0] == "start" and "--" in argv:
+        k = argv.index("--")
+        argv, command = argv[:k], argv[k + 1:]
+    ap = argparse.ArgumentParser(prog="cc-jobs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start"); s.add_argument("name"); s.add_argument("--cwd"); s.add_argument("--note")
+    s = sub.add_parser("list"); s.add_argument("--all", action="store_true"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("status"); s.add_argument("id")
+    s = sub.add_parser("logs"); s.add_argument("id"); s.add_argument("-n", type=int, default=50); s.add_argument("--grep")
+    s = sub.add_parser("stop"); s.add_argument("id")
+    sub.add_parser("clean")
+    a = ap.parse_args(argv)
+    a.command = command
+    {"start": cmd_start, "list": cmd_list, "status": cmd_status, "logs": cmd_logs, "stop": cmd_stop,
+     "clean": cmd_clean}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
