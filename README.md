@@ -53,9 +53,20 @@ cc-jobs list                 # running and finished jobs; --all includes removed
 cc-jobs logs ocr -n 20       # last lines of output; --grep TEXT to filter
 cc-jobs status ocr
 cc-jobs stop ocr             # this job and every process it started
+cc-jobs start viewer --app -- ./my-electron-app   # a desktop app, see below
 cc-jobs clean                # remove finished jobs from the list; logs stay in the journal
 cc-jobs --host gpu-box list  # the same on another machine
 ```
+
+### Desktop apps: `--app`
+
+By default `stop` sends SIGTERM to every process of the job at once. That suits scripts, training and
+downloads, but multi-process desktop apps such as Electron can crash when their helper processes die before
+the main one. With `--app`, `stop` sends SIGTERM to the main process only, and kills whatever is left after
+it has exited (systemd `KillMode=mixed`).
+
+Give the app itself as the command. If you wrap it in a script, end the script with `exec`, otherwise the
+shell is the main process and the app does not get the signal.
 
 A job id is the unit name. Any unique part of it also works, such as the name or the start time. If a part
 matches more than one job, cc-jobs refuses and lists the matches.
@@ -72,7 +83,7 @@ The state is one of:
 
 | tool | what it does |
 |---|---|
-| `job_start(name, command, cwd?, note?, host?)` | start a job, return its id |
+| `job_start(name, command, cwd?, note?, app?, host?)` | start a job, return its id |
 | `job_list(all?, host?)` | jobs with state, pid, start time, command |
 | `job_status(id, host?)` | details of one job |
 | `job_logs(id, lines?, grep?, host?)` | last lines of its output |

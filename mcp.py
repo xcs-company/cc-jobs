@@ -43,6 +43,9 @@ TOOLS = [
          "command": {"type": "string", "description": "shell command line (run with bash -lc)"},
          "cwd": {"type": "string", "description": "working directory (default: home)"},
          "note": {"type": "string", "description": "what the job is for"},
+         "app": {"type": "boolean", "default": False,
+                 "description": "set for desktop (GUI) apps such as Electron: job_stop then signals only the main process "
+                                "first, so the app can shut down cleanly. Give a single command, not a script"},
          "host": HOST}}},
     {"name": "job_list",
      "description": "List jobs started through cc-jobs with state (running / finished / exit N / failed), pid, start time and command.",
@@ -77,6 +80,8 @@ def call(name, a):
             args += ["--cwd", a["cwd"]]
         if a.get("note"):
             args += ["--note", a["note"]]
+        if a.get("app"):
+            args.append("--app")
         return cc(h, *args, "--", "bash", "-c", a["command"])
     if name == "job_list":
         return cc(h, "list", *(["--all"] if a.get("all") else []))

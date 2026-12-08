@@ -6,7 +6,7 @@ session (linger is on), systemd tracks every process it starts (stop kills the w
 look-alike), and its output goes to the journal. A record of each start is kept in
 ~/.local/state/cc-jobs/jobs.jsonl, so finished jobs can still be listed and their logs read.
 
-    cc-jobs start NAME [--cwd DIR] [--note TEXT] -- COMMAND [ARGS...]
+    cc-jobs start NAME [--cwd DIR] [--note TEXT] [--app] -- COMMAND [ARGS...]
     cc-jobs list [--all] [--json]
     cc-jobs status ID
     cc-jobs logs ID [-n LINES] [--grep TEXT]
@@ -118,8 +118,11 @@ def cmd_start(a):
     line = " ".join(shlex.quote(c) for c in cmd)
     # bash -lc: the user's PATH as in a login shell; exec so the command itself is the main process.
     # RemainAfterExit keeps the unit after it ends, so list/status still show how it finished.
+    # --app(화면 앱): 종료할 때 본체에만 SIGTERM을 보내고, 본체가 끝난 뒤 남은 프로세스를 정리한다(mixed).
+    # Electron 같은 앱은 보조 프로세스가 먼저 죽으면 본체가 비정상 종료하기 때문이다.
+    kill_mode = "mixed" if a.app else "control-group"
     run(["systemd-run", "--user", "--quiet", f"--unit={unit}", f"--description=cc-jobs {name}: {line[:200]}",
-         f"--working-directory={cwd}", "-p", "RemainAfterExit=yes", "-p", "KillMode=control-group",
+         f"--working-directory={cwd}", "-p", "RemainAfterExit=yes", "-p", f"KillMode={kill_mode}",
          "bash", "-lc", f"exec {line}"])
     STATE.mkdir(parents=True, exist_ok=True)
     with open(REC, "a") as f:
@@ -207,6 +210,7 @@ def main():
     ap = argparse.ArgumentParser(prog="cc-jobs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start"); s.add_argument("name"); s.add_argument("--cwd"); s.add_argument("--note")
+    s.add_argument("--app", action="store_true", help="desktop app: on stop, signal only the main process first, then clean up the rest")
     s = sub.add_parser("list"); s.add_argument("--all", action="store_true"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("status"); s.add_argument("id")
     s = sub.add_parser("logs"); s.add_argument("id"); s.add_argument("-n", type=int, default=50); s.add_argument("--grep")
