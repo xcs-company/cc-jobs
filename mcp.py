@@ -46,6 +46,9 @@ TOOLS = [
          "app": {"type": "boolean", "default": False,
                  "description": "set for desktop (GUI) apps such as Electron: job_stop then signals only the main process "
                                 "first, so the app can shut down cleanly. Give a single command, not a script"},
+         "restart_on_boot": {"type": "boolean", "default": False,
+                             "description": "run the same command again after a reboot that cut the job off. It starts the command "
+                                            "over, so use it only for jobs that save their progress and continue from it. Not with app"},
          "host": HOST}}},
     {"name": "job_list",
      "description": "List jobs started through cc-jobs with state (running / finished / exit N / failed), pid, start time and command.",
@@ -82,6 +85,8 @@ def call(name, a):
             args += ["--note", a["note"]]
         if a.get("app"):
             args.append("--app")
+        if a.get("restart_on_boot"):
+            args.append("--restart-on-boot")
         return cc(h, *args, "--", "bash", "-c", a["command"])
     if name == "job_list":
         return cc(h, "list", *(["--all"] if a.get("all") else []))

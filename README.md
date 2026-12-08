@@ -68,6 +68,23 @@ it has exited (systemd `KillMode=mixed`).
 Give the app itself as the command. If you wrap it in a script, end the script with `exec`, otherwise the
 shell is the main process and the app does not get the signal.
 
+### After a reboot: `--restart-on-boot`
+
+```bash
+cc-jobs start train --restart-on-boot -- python train.py --resume
+```
+
+If a reboot, a power cut or a logout ends the job, cc-jobs runs the **same command again** at the next boot,
+under the same id. Jobs that finished, failed or were stopped with `cc-jobs stop` are not started again.
+
+This restarts the command, it does not restore the process. Use it only for jobs that save their own progress
+and continue from it. Other jobs start over from the beginning.
+
+- `install.sh` enables `cc-jobs-boot.service`, which does the restarting. Turn lingering on to have it run at
+  boot rather than at your next login.
+- The network may not be up yet when the job starts. A job that needs it should wait or retry by itself.
+- It cannot be combined with `--app`.
+
 A job id is the unit name. Any unique part of it also works, such as the name or the start time. If a part
 matches more than one job, cc-jobs refuses and lists the matches.
 
@@ -77,13 +94,14 @@ The state is one of:
 - `finished`
 - `exit N`
 - `failed (...)`
+- `interrupted`: a `--restart-on-boot` job that was cut off and will start again at the next boot (`stop` cancels that)
 - `removed, was ...`, after `stop` or `clean`
 
 ## MCP tools
 
 | tool | what it does |
 |---|---|
-| `job_start(name, command, cwd?, note?, app?, host?)` | start a job, return its id |
+| `job_start(name, command, cwd?, note?, app?, restart_on_boot?, host?)` | start a job, return its id |
 | `job_list(all?, host?)` | jobs with state, pid, start time, command |
 | `job_status(id, host?)` | details of one job |
 | `job_logs(id, lines?, grep?, host?)` | last lines of its output |

@@ -13,8 +13,23 @@ install -m 755 "$SRC/cc-jobs" "$DST/cc-jobs"
 install -m 644 "$SRC/mcp.py" "$DST/mcp.py"
 ln -sf "$DST/cc-jobs" "$HOME/.local/bin/cc-jobs"
 [ -f "$HOME/.config/cc-jobs/hosts" ] || printf '# one ssh host per line, e.g.\n# gpu-box  # the machine with the big GPU\n' > "$HOME/.config/cc-jobs/hosts"
+# Starts the --restart-on-boot jobs that a reboot cut off. Does nothing when there are none.
+UNITS=$HOME/.config/systemd/user
+mkdir -p "$UNITS"
+cat > "$UNITS/cc-jobs-boot.service" <<'EOF'
+[Unit]
+Description=cc-jobs: restart the jobs a reboot cut off
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/opt/cc-jobs/cc-jobs boot
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user enable --quiet cc-jobs-boot.service
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
-  echo "note: lingering is off, so jobs stop when you log out. Turn it on with: sudo loginctl enable-linger $USER"
+  echo "note: lingering is off, so jobs stop when you log out, and --restart-on-boot jobs wait for your next login. Turn it on with: sudo loginctl enable-linger $USER"
 fi
 if [ "${1:-}" = --register ]; then
   claude mcp add -s user cc-jobs -- python3 "$DST/mcp.py"

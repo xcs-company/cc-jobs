@@ -6,17 +6,19 @@ session (linger is on), systemd tracks every process it starts (stop kills the w
 look-alike), and its output goes to the journal. A record of each start is kept in
 ~/.local/state/cc-jobs/jobs.jsonl, so finished jobs can still be listed and their logs read.
 
-    cc-jobs start NAME [--cwd DIR] [--note TEXT] [--app] -- COMMAND [ARGS...]
+    cc-jobs start NAME [--cwd DIR] [--note TEXT] [--app | --restart-on-boot] -- COMMAND [ARGS...]
     cc-jobs list [--all] [--json]
     cc-jobs status ID
     cc-jobs logs ID [-n LINES] [--grep TEXT]
     cc-jobs stop ID
     cc-jobs clean                         forget finished jobs (their units; the journal keeps the logs)
+    cc-jobs boot                          start --restart-on-boot jobs a reboot cut off (run by cc-jobs-boot.service)
     cc-jobs --host HOST ...               the same on another machine over ssh (cc-jobs installed there too)
 
 ID is the unit name (cc-...), or a unique part of it such as the name or the start time.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -75,11 +77,22 @@ def ended():
         return {}
 
 
-def remember(unit, state, when):
-    e = ended()
-    e[unit] = {"state": state, "ended": when}
+def remember(unit, state, when, keep=False, overwrite=True):
+    """keep: 유닛이 사라진 뒤에도 clean 전까지 list에 보인다."""
     STATE.mkdir(parents=True, exist_ok=True)
-    ENDED.write_text(json.dumps(e, ensure_ascii=False))
+    # 여러 작업이 동시에 끝나도 기록을 잃지 않게 잠그고, 정전에도 파일이 깨지지 않게 새 파일로 바꿔 넣는다.
+    with open(STATE / "ended.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        e = ended()
+        if unit in e and not overwrite:
+            return
+        e[unit] = {"state": state, "ended": when, **({"keep": True} if keep else {})}
+        tmp = STATE / "ended.json.tmp"
+        with open(tmp, "w") as f:
+            f.write(json.dumps(e, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ENDED)
 
 
 def state_of(p):
@@ -95,6 +108,20 @@ def state_of(p):
     return a or "?"
 
 
+def job_state(r, p):
+    """(상태, 끝난 시각, list에 보일지). 유닛이 사라졌으면 끝난 기록으로 판단한다."""
+    st = state_of(p)
+    if st != "gone":
+        return st, p.get("ExecMainExitTimestamp") or "", True
+    old = ended().get(r["unit"])
+    if old is None and r.get("boot"):
+        return "interrupted", "", True  # 끝난 기록이 없다: 다음 부팅 때 다시 띄울 작업
+    old = old or {}
+    if old.get("keep"):
+        return old["state"], old["ended"], True
+    return "removed, was " + old.get("state", "?"), old.get("ended", ""), False
+
+
 def resolve(key):
     recs = records()
     exact = [r for r in recs if r["unit"] == key]
@@ -108,40 +135,84 @@ def resolve(key):
     sys.exit(f"'{key}' matches {len(hits)} jobs, be more specific:\n" + "\n".join(r["unit"] for r in hits))
 
 
+def launch(r, check=True):
+    """기록 하나(unit, name, cwd, command, app, boot)를 systemd 유닛으로 띄운다."""
+    # bash -lc: the user's PATH as in a login shell; exec so the command itself is the main process.
+    # --app(화면 앱): 종료할 때 본체에만 SIGTERM을 보내고, 본체가 끝난 뒤 남은 프로세스를 정리한다(mixed).
+    # Electron 같은 앱은 보조 프로세스가 먼저 죽으면 본체가 비정상 종료하기 때문이다.
+    props = ["-p", "KillMode=" + ("mixed" if r.get("app") else "control-group")]
+    if r.get("boot"):
+        # 본체가 끝나는 즉시 _ended가 기록하게 한다. RemainAfterExit를 쓰면 유닛을 멈출 때까지 불리지 않는다.
+        props += ["-p", f'ExecStopPost="{sys.executable}" "{os.path.realpath(__file__)}" _ended {r["unit"]}']
+    else:
+        # RemainAfterExit keeps the unit after it ends, so list/status still show how it finished.
+        props += ["-p", "RemainAfterExit=yes"]
+    return run(["systemd-run", "--user", "--quiet", f"--unit={r['unit']}",
+                f"--description=cc-jobs {r['name']}: {r['command'][:200]}", f"--working-directory={r['cwd']}",
+                *props, "bash", "-lc", f"exec {r['command']}"], check=check)
+
+
 def cmd_start(a):
     if not a.command:
         sys.exit("give the command after --")
+    if a.app and a.restart_on_boot:
+        sys.exit("--restart-on-boot cannot be used with --app: there is no display yet at boot")
     cmd = a.command
     name = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.name).strip("-") or "job"
     unit = f"cc-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
     cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
     line = " ".join(shlex.quote(c) for c in cmd)
-    # bash -lc: the user's PATH as in a login shell; exec so the command itself is the main process.
-    # RemainAfterExit keeps the unit after it ends, so list/status still show how it finished.
-    # --app(화면 앱): 종료할 때 본체에만 SIGTERM을 보내고, 본체가 끝난 뒤 남은 프로세스를 정리한다(mixed).
-    # Electron 같은 앱은 보조 프로세스가 먼저 죽으면 본체가 비정상 종료하기 때문이다.
-    kill_mode = "mixed" if a.app else "control-group"
-    run(["systemd-run", "--user", "--quiet", f"--unit={unit}", f"--description=cc-jobs {name}: {line[:200]}",
-         f"--working-directory={cwd}", "-p", "RemainAfterExit=yes", "-p", f"KillMode={kill_mode}",
-         "bash", "-lc", f"exec {line}"])
+    r = {"unit": unit, "name": name, "cwd": cwd, "command": line, "note": a.note or "",
+         "started": time.strftime("%F %T"), **({"app": True} if a.app else {}),
+         **({"boot": True} if a.restart_on_boot else {})}
+    launch(r)
     STATE.mkdir(parents=True, exist_ok=True)
     with open(REC, "a") as f:
-        f.write(json.dumps({"unit": unit, "name": name, "cwd": cwd, "command": line, "note": a.note or "",
-                            "started": time.strftime("%F %T")}, ensure_ascii=False) + "\n")
+        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     time.sleep(0.5)
-    print(json.dumps({"id": unit, "state": state_of(show(unit)), "pid": show(unit).get("MainPID")}))
+    p = show(unit)
+    print(json.dumps({"id": unit, "state": job_state(r, p)[0], "pid": p.get("MainPID")}))
+    if a.restart_on_boot and run(["systemctl", "--user", "is-enabled", "cc-jobs-boot.service"], check=False).returncode != 0:
+        print("warning: cc-jobs-boot.service is not enabled, so this job will not restart at boot. Run install.sh",
+              file=sys.stderr)
+
+
+def cmd_ended(a):
+    """--restart-on-boot 작업의 ExecStopPost: 어떻게 끝났는지 기록한다."""
+    # 재부팅·종료·로그아웃 중이면 기록하지 않는다. SIGTERM을 받고 종료 코드 0으로 끝나는 프로그램도 있어
+    # 종료 코드만으로는 다 끝난 것인지 끊긴 것인지 알 수 없다. 상태를 묻지 못할 때도 끊긴 것으로 본다.
+    s = run(["systemctl", "--user", "is-system-running"], check=False).stdout.strip()
+    if s in ("", "stopping", "offline", "unknown"):
+        return
+    result, code, status = (os.environ.get(k, "?") for k in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+    if result != "success":
+        state = f"failed ({result}, exit {status})"
+    else:
+        state = "finished" if code == "exited" else f"stopped ({status})"
+    # cc-jobs stop이 먼저 남긴 기록은 덮어쓰지 않는다
+    remember(a.id, state, time.strftime("%F %T"), keep=True, overwrite=False)
+
+
+def cmd_boot(a):
+    """끝난 기록 없이 사라진 --restart-on-boot 작업을 같은 이름으로 다시 띄운다."""
+    failed = False
+    for r in records():
+        if r.get("boot") and job_state(r, show(r["unit"]))[0] == "interrupted":
+            x = launch(r, check=False)
+            failed |= x.returncode != 0
+            print(f"{r['unit']}: " + ("restarted" if x.returncode == 0 else f"could not restart: {x.stderr.strip()}"))
+    sys.exit(1 if failed else 0)
 
 
 def rows(all_):
     out = []
     for r in records():
         p = show(r["unit"])
-        st, end = state_of(p), p.get("ExecMainExitTimestamp") or ""
-        if st == "gone":
-            if not all_:
-                continue
-            old = ended().get(r["unit"], {})
-            st, end = "removed, was " + old.get("state", "?"), old.get("ended", "")
+        st, end, visible = job_state(r, p)
+        if not visible and not all_:
+            continue
         out.append({"id": r["unit"], "name": r["name"], "state": st, "pid": int(p.get("MainPID") or 0),
                     "started": r["started"], "ended": end,
                     "cwd": r["cwd"], "command": r["command"], "note": r.get("note", "")})
@@ -162,8 +233,8 @@ def cmd_list(a):
 def cmd_status(a):
     r = resolve(a.id)
     p = show(r["unit"])
-    print(json.dumps({**r, "state": state_of(p), "pid": int(p.get("MainPID") or 0),
-                      "ended": p.get("ExecMainExitTimestamp") or "", "memory": p.get("MemoryCurrent")},
+    st, end, _ = job_state(r, p)
+    print(json.dumps({**r, "state": st, "pid": int(p.get("MainPID") or 0), "ended": end, "memory": p.get("MemoryCurrent")},
                      ensure_ascii=False, indent=1))
 
 
@@ -179,9 +250,10 @@ def cmd_logs(a):
 def cmd_stop(a):
     r = resolve(a.id)
     p = show(r["unit"])
-    before = state_of(p)
-    remember(r["unit"], "stopped by cc-jobs stop" if before == "running" else before,
-             time.strftime("%F %T") if before == "running" else p.get("ExecMainExitTimestamp", ""))
+    before, end, visible = job_state(r, p)
+    live = before in ("running", "interrupted")  # interrupted: 멈추면 다음 부팅 때 다시 띄우지 않는다
+    if visible:
+        remember(r["unit"], "stopped by cc-jobs stop" if live else before, time.strftime("%F %T") if live else end)
     run(["systemctl", "--user", "stop", r["unit"]], check=False)
     run(["systemctl", "--user", "reset-failed", r["unit"]], check=False)
     print(json.dumps({"id": r["unit"], "was": before, "now": state_of(show(r["unit"]))}))
@@ -190,7 +262,7 @@ def cmd_stop(a):
 def cmd_clean(a):
     done = []
     for r in rows(False):
-        if r["state"] != "running":
+        if r["state"] not in ("running", "interrupted"):
             remember(r["id"], r["state"], r["ended"])
             run(["systemctl", "--user", "stop", r["id"]], check=False)
             run(["systemctl", "--user", "reset-failed", r["id"]], check=False)
@@ -211,15 +283,19 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start"); s.add_argument("name"); s.add_argument("--cwd"); s.add_argument("--note")
     s.add_argument("--app", action="store_true", help="desktop app: on stop, signal only the main process first, then clean up the rest")
+    s.add_argument("--restart-on-boot", action="store_true",
+                   help="run the command again after a reboot that cut it off (for jobs that save their own progress)")
     s = sub.add_parser("list"); s.add_argument("--all", action="store_true"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("status"); s.add_argument("id")
     s = sub.add_parser("logs"); s.add_argument("id"); s.add_argument("-n", type=int, default=50); s.add_argument("--grep")
     s = sub.add_parser("stop"); s.add_argument("id")
     sub.add_parser("clean")
+    sub.add_parser("boot")
+    s = sub.add_parser("_ended"); s.add_argument("id")
     a = ap.parse_args(argv)
     a.command = command
     {"start": cmd_start, "list": cmd_list, "status": cmd_status, "logs": cmd_logs, "stop": cmd_stop,
-     "clean": cmd_clean}[a.cmd](a)
+     "clean": cmd_clean, "boot": cmd_boot, "_ended": cmd_ended}[a.cmd](a)
 
 
 if __name__ == "__main__":
