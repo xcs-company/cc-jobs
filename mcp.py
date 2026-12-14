@@ -2,7 +2,7 @@
 """MCP server (stdio) over the cc-jobs command: Claude Code starts, watches and stops its long-running jobs
 on this machine or on other machines reachable over ssh, through these tools instead of nohup / pkill.
 
-    claude mcp add -s user cc-jobs -- python3 ~/.local/opt/cc-jobs/mcp.py
+    claude mcp add -s user cc-jobs -- python3 /opt/tools/cc-jobs/mcp.py
 
 Other machines: one ssh host per line in ~/.config/cc-jobs/hosts (cc-jobs must be installed there too).
 

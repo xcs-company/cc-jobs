@@ -1,12 +1,12 @@
 #!/bin/bash
-# Install cc-jobs for the current user: ~/.local/opt/cc-jobs (program), ~/.local/bin/cc-jobs (command).
+# Install cc-jobs for the current user: /opt/tools/cc-jobs (program), ~/.local/bin/cc-jobs (command).
 #   ./install.sh              install / update
 #   ./install.sh --register   also register the MCP server with Claude Code (user scope)
 # Run it on every machine you want jobs on; list the remote ones in ~/.config/cc-jobs/hosts on the
 # machine where Claude Code runs.
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")" && pwd)
-DST=$HOME/.local/opt/cc-jobs
+DST=/opt/tools/cc-jobs
 command -v systemd-run >/dev/null || { echo "systemd-run not found: cc-jobs needs systemd" >&2; exit 1; }
 mkdir -p "$DST" "$HOME/.local/bin" "$HOME/.config/cc-jobs"
 install -m 755 "$SRC/cc-jobs" "$DST/cc-jobs"
@@ -22,7 +22,7 @@ Description=cc-jobs: restart the jobs a reboot cut off
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/opt/cc-jobs/cc-jobs boot
+ExecStart=/opt/tools/cc-jobs/cc-jobs boot
 
 [Install]
 WantedBy=default.target
